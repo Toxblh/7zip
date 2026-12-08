@@ -1088,6 +1088,34 @@ static void SkipMatchesSpec(UInt32 lenLimit, UInt32 curMatch, UInt32 pos, const 
 }
 
 
+/*
+BT4_PREFETCH_NEXT : e2k (in-order core) can't overlap the cache misses of the next
+  position with the work for the current position. So we start these misses early:
+    (pos + 2) : the Bt4 hash slot,
+    (pos + 1) : the root tree node and the window bytes of the candidate from the hash slot.
+  These are prefetches only: stale or empty hash values are harmless.
+  (lenLimit > 6) guarantees that (cur[0] ... cur[5]) bytes are available.
+*/
+#if defined(__e2k__) && defined(__GNUC__)
+#define BT4_PREFETCH_NEXT(p, cur, lenLimit) \
+  if ((lenLimit) > 6) { \
+    const Byte *c2 = (cur) + 2; \
+    const Byte *c1 = (cur) + 1; \
+    UInt32 t2 = (p)->crc[c2[0]] ^ c2[1]; \
+    UInt32 t1 = (p)->crc[c1[0]] ^ c1[1]; \
+    t2 ^= ((UInt32)c2[2] << 8); \
+    t1 ^= ((UInt32)c1[2] << 8); \
+    __builtin_prefetch((p)->hash + kFix4HashSize + ((t2 ^ ((p)->crc[c2[3]] << kLzHash_CrcShift_1)) & (p)->hashMask)); \
+    { const UInt32 m1 = ((p)->hash + kFix4HashSize)[(t1 ^ ((p)->crc[c1[3]] << kLzHash_CrcShift_1)) & (p)->hashMask]; \
+      const UInt32 d1 = (p)->pos + 1 - m1; \
+      if (d1 < (p)->cyclicBufferSize) { \
+        const size_t cbp1 = (size_t)(p)->cyclicBufferPos + 1; \
+        __builtin_prefetch((p)->son + ((cbp1 - d1 + (cbp1 < d1 ? (p)->cyclicBufferSize : 0)) << 1)); \
+        __builtin_prefetch(c1 - d1); }}}
+#else
+#define BT4_PREFETCH_NEXT(p, cur, lenLimit)
+#endif
+
 #define MOVE_POS \
   p->cyclicBufferPos++; \
   p->buffer++; \
@@ -1225,6 +1253,7 @@ static UInt32* Bt4_MatchFinder_GetMatches(void *_p, UInt32 *distances)
   UInt32 *hash;
   GET_MATCHES_HEADER(4)
 
+  BT4_PREFETCH_NEXT(p, cur, lenLimit)
   HASH4_CALC
 
   hash = p->hash;
@@ -1558,6 +1587,7 @@ static void Bt4_MatchFinder_Skip(void *_p, UInt32 num)
   {
     UInt32 h2, h3;
     UInt32 *hash;
+    BT4_PREFETCH_NEXT(p, cur, lenLimit)
     HASH4_CALC
     hash = p->hash;
     curMatch = (hash + kFix4HashSize)[hv];
