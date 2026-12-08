@@ -28,7 +28,17 @@ RC_MUL(a, b) : the multiplication for (bound) in the range decoder.
   #define RC_MUL(a, b)  ((a) * (b))
 #endif
 
-#ifndef Z7_LZMA_DEC_OPT
+/*
+Z7_LZMA_DEC_OPT_E2K : the e2k variant of Z7_LZMA_DEC_OPT.
+  The external asm code (Asm/e2k/LzmaDecOpt.s) decodes the runs of literals,
+  and LzmaDec_E2k_Help() in this file decodes all other symbols.
+  So the C decoder macros are required in that mode too.
+*/
+#if defined(Z7_LZMA_DEC_OPT) && defined(__e2k__)
+  #define Z7_LZMA_DEC_OPT_E2K
+#endif
+
+#if !defined(Z7_LZMA_DEC_OPT) || defined(Z7_LZMA_DEC_OPT_E2K)
 
 /*
 Z7_LZMA_DEC_USE_SPEC_LOAD : the probabilities of both child nodes of the
@@ -320,14 +330,21 @@ Out:
 */
 
 
-#ifdef Z7_LZMA_DEC_OPT
+#if defined(Z7_LZMA_DEC_OPT) && !defined(Z7_LZMA_DEC_OPT_E2K)
 
 int Z7_FASTCALL LZMA_DECODE_REAL(CLzmaDec *p, SizeT limit, const Byte *bufLimit);
 
 #else
 
+#ifdef Z7_LZMA_DEC_OPT_E2K
+// the generic C decoder is used only for (lc > 4) in that mode
+#define LZMA_DECODE_REAL_C  LzmaDec_DecodeReal_C
+#else
+#define LZMA_DECODE_REAL_C  LZMA_DECODE_REAL
+#endif
+
 static
-int Z7_FASTCALL LZMA_DECODE_REAL(CLzmaDec *p, SizeT limit, const Byte *bufLimit)
+int Z7_FASTCALL LZMA_DECODE_REAL_C(CLzmaDec *p, SizeT limit, const Byte *bufLimit)
 {
   CLzmaProb *probs = GET_PROBS;
   unsigned state = (unsigned)p->state;
@@ -725,6 +742,509 @@ int Z7_FASTCALL LZMA_DECODE_REAL(CLzmaDec *p, SizeT limit, const Byte *bufLimit)
   return SZ_OK;
 }
 #endif
+
+
+#ifdef Z7_LZMA_DEC_OPT_E2K
+
+/*
+---------- e2k (elbrus-v5) optimized decoder ----------
+
+LzmaDec_E2k_Run() (Asm/e2k/LzmaDecOpt.s) is a hand-scheduled e2k decoder of
+the runs of literals (normal and matched literals and the IsMatch bit
+between them). It calls LzmaDec_E2k_Help() for everything else.
+
+LzmaDec_E2k_Help(p, limit, bufLimit, mode)
+  In:  the decoder state in (p) is stored and the range coder is normalized.
+       mode == 0 : the next symbol is not decoded yet.
+       mode == 1 : the IsMatch bit of the next symbol was decoded by the asm code,
+                   it was (1), but the IsMatch probability was not updated.
+  It decodes the symbols in the "eager" form (see below), while
+  (dicPos < limit && buf < bufLimit), until the next literal.
+  Out: the decoder state in (p) is stored, and it returns:
+    (E2K_HELP_END       << 56) | probs : the limits were reached (SZ_OK)
+    (E2K_HELP_END_ERROR << 56) | probs : data error (SZ_ERROR_DATA)
+    (E2K_HELP_LIT       << 56) | (address of probs of normal literal + 1)
+    (E2K_HELP_MATCHED_LIT << 56) | (matchByte << 48) | (address of first matched literal prob + 1)
+       for a literal: the IsMatch bit (0) was decoded and the range coder is normalized,
+       but (processedPos) and (state) are not changed yet.
+  The addresses must fit in 48 bits.
+
+The asm code checks (buf) at the 7th bit of each literal against (bufLimit - 2),
+and it checks (dicPos < limit) after each literal.
+
+The "eager" form of the range decoder:
+  The range is normalized right after each bit, separately in each outcome,
+  and the multiplication for the next bit is issued inside that outcome.
+  So the serial chain of each bit is (multiply -> compare -> predicated multiply).
+*/
+
+#define E2K_HELP_MATCHED_LIT  0
+#define E2K_HELP_END          1
+#define E2K_HELP_END_ERROR    2
+#define E2K_HELP_LIT          3
+
+/* the asm code uses these offsets of the fields in CLzmaDec */
+#define E2K_CHECK_OFFSET(f, v)  typedef char LzmaDec_E2k_Check_ ## f [offsetof(CLzmaDec, f) == (v) ? 1 : -1];
+E2K_CHECK_OFFSET(prop,         0x00)
+E2K_CHECK_OFFSET(probs_1664,   0x10)
+E2K_CHECK_OFFSET(dic,          0x18)
+E2K_CHECK_OFFSET(dicPos,       0x28)
+E2K_CHECK_OFFSET(buf,          0x30)
+E2K_CHECK_OFFSET(range,        0x38)
+E2K_CHECK_OFFSET(code,         0x3c)
+E2K_CHECK_OFFSET(processedPos, 0x40)
+E2K_CHECK_OFFSET(state,        0x58)
+E2K_CHECK_OFFSET(remainLen,    0x5c)
+
+
+/* (range << 8) >> kNumBitModelTotalBits == range >> 3 */
+#define UPD0(p) *(p) = (CLzmaProb)(ttt + ((kBitModelTotal - ttt) >> kNumMoveBits));
+#define UPD1(p) *(p) = (CLzmaProb)(ttt - (ttt >> kNumMoveBits));
+#define LEAF0_N  { if (bound < kTopValue) { range = bound << 8; code = (code << 8) | (*buf++); } else range = bound; }
+#define LEAF1_N  { UInt32 rb_ = range - bound; code -= bound; \
+  if (bound > range - kTopValue) { range = rb_ << 8; code = (code << 8) | (*buf++); } else range = rb_; }
+#define LEAF0_T(tn) { unsigned tn_ = (tn); \
+  if (bound < kTopValue) { range = bound << 8; code = (code << 8) | (*buf++); bound = RC_MUL(bound >> 3, tn_); } \
+  else { range = bound; bound = RC_MUL(bound >> kNumBitModelTotalBits, tn_); } ttt = tn_; }
+#define LEAF1_T(tn) { unsigned tn_ = (tn); UInt32 rb_ = range - bound; code -= bound; \
+  if (bound > range - kTopValue) { range = rb_ << 8; code = (code << 8) | (*buf++); bound = RC_MUL(rb_ >> 3, tn_); } \
+  else { range = rb_; bound = RC_MUL(rb_ >> kNumBitModelTotalBits, tn_); } ttt = tn_; }
+#define BIT_FRESH(p) ttt = *(p); bound = RC_MUL(range >> kNumBitModelTotalBits, ttt);
+#define TREE_E(probs, i) { unsigned t0_ = (probs)[(size_t)(i) * 2], t1_ = (probs)[(size_t)(i) * 2 + 1]; \
+  if (code < bound) { UPD0((probs) + (i)) i = (i + i); LEAF0_T(t0_) } \
+  else { UPD1((probs) + (i)) i = (i + i) + 1; LEAF1_T(t1_) } }
+#define TREE_E_LAST(probs, i) { \
+  if (code < bound) { UPD0((probs) + (i)) i = (i + i); LEAF0_N } \
+  else { UPD1((probs) + (i)) i = (i + i) + 1; LEAF1_N } }
+#define TREE_E_LASTT(probs, i, tn0, tn1) { \
+  if (code < bound) { UPD0((probs) + (i)) i = (i + i); LEAF0_T(tn0) } \
+  else { UPD1((probs) + (i)) i = (i + i) + 1; LEAF1_T(tn1) } }
+#define REV_E(p, i, m) { unsigned t0_ = (p)[(size_t)(i) + (m)], t1_ = (p)[(size_t)(i) + (m) * 2]; \
+  if (code < bound) { UPD0((p) + (i)) i += (m); LEAF0_T(t0_) } else { UPD1((p) + (i)) i += (m) * 2; LEAF1_T(t1_) } }
+#define NEXT_ISMATCH_PROB (probs + IsMatch + CALC_POS_STATE(processedPos, pbMask) + state)
+
+#define E2K_STORE_STATE \
+  p->buf = buf; p->range = range; p->code = code; p->remainLen = (UInt32)len; \
+  p->dicPos = dicPos; p->processedPos = processedPos; \
+  p->reps[0] = rep0; p->reps[1] = rep1; p->reps[2] = rep2; p->reps[3] = rep3; \
+  p->state = (UInt32)state;
+
+UInt64 Z7_FASTCALL LzmaDec_E2k_Help(CLzmaDec *p, SizeT limit, const Byte *bufLimit, unsigned mode);
+UInt64 Z7_FASTCALL LzmaDec_E2k_Help(CLzmaDec *p, SizeT limit, const Byte *bufLimit, unsigned mode)
+{
+  CLzmaProb *probs = GET_PROBS;
+  unsigned state = (unsigned)p->state;
+  UInt32 rep0 = p->reps[0], rep1 = p->reps[1], rep2 = p->reps[2], rep3 = p->reps[3];
+  unsigned pbMask = ((unsigned)1 << (p->prop.pb)) - 1;
+  unsigned lc = p->prop.lc;
+  unsigned lpMask = ((unsigned)0x100 << p->prop.lp) - ((unsigned)0x100 >> lc);
+
+  Byte *dic = p->dic;
+  SizeT dicBufSize = p->dicBufSize;
+  SizeT dicPos = p->dicPos;
+  
+  UInt32 processedPos = p->processedPos;
+  UInt32 checkDicSize = p->checkDicSize;
+  unsigned len = 0;
+
+  const Byte *buf = p->buf;
+  UInt32 range = p->range;
+  UInt32 code = p->code;
+
+  UInt32 bound;
+  unsigned ttt;
+  ttt = *NEXT_ISMATCH_PROB; bound = mode ? 0 : RC_MUL(range >> kNumBitModelTotalBits, ttt);
+  do
+  {
+    CLzmaProb *prob;
+    unsigned posState = CALC_POS_STATE(processedPos, pbMask);
+
+    prob = probs + IsMatch + COMBINED_PS_STATE;
+    /* ttt == *prob and bound were prepared at the end of the previous symbol */
+    if (code < bound)
+    {
+      UPD0(prob)
+      prob = probs + Literal;
+      if (processedPos != 0 || checkDicSize != 0)
+        prob += (UInt32)3 * ((((processedPos << 8) + dic[(dicPos == 0 ? dicBufSize : dicPos) - 1]) & lpMask) << lc);
+      /* the literal is decoded by the asm code */
+      LEAF0_N
+      E2K_STORE_STATE
+      if (state < kNumLitStates)
+        return (UInt64)(size_t)(prob + 1) | ((UInt64)E2K_HELP_LIT << 56);
+      {
+        const unsigned mb = dic[dicPos - rep0 + (dicPos < rep0 ? dicBufSize : 0)];
+        return (UInt64)(size_t)(prob + 0x100 + ((mb << 1) & 0x100) + 1)
+            | ((UInt64)E2K_HELP_MATCHED_LIT << 56) | ((UInt64)mb << 48);
+      }
+    }
+    
+    {
+      UPD1(prob)
+      LEAF1_T(*(probs + IsRep + state))
+      prob = probs + IsRep + state;
+      if (code < bound)
+      {
+        UPD0(prob)
+        LEAF0_T(*(probs + LenCoder + LenChoice))
+        state += kNumStates;
+        prob = probs + LenCoder;
+      }
+      else
+      {
+        UPD1(prob)
+        LEAF1_T(*(probs + IsRepG0 + state))
+        prob = probs + IsRepG0 + state;
+        if (code < bound)
+        {
+          UPD0(prob)
+          LEAF0_T(*(probs + IsRep0Long + COMBINED_PS_STATE))
+          prob = probs + IsRep0Long + COMBINED_PS_STATE;
+          if (code < bound)
+          {
+            UPD0(prob)
+            dic[dicPos] = dic[dicPos - rep0 + (dicPos < rep0 ? dicBufSize : 0)];
+            dicPos++;
+            processedPos++;
+            state = state < kNumLitStates ? 9 : 11;
+            LEAF0_T(*NEXT_ISMATCH_PROB)
+            continue;
+          }
+          UPD1(prob)
+          LEAF1_T(*(probs + RepLenCoder + LenChoice))
+        }
+        else
+        {
+          UInt32 distance;
+          UPD1(prob)
+          LEAF1_T(*(probs + IsRepG1 + state))
+          prob = probs + IsRepG1 + state;
+          if (code < bound)
+          {
+            UPD0(prob)
+            LEAF0_T(*(probs + RepLenCoder + LenChoice))
+            distance = rep1;
+          }
+          else
+          {
+            UPD1(prob)
+            LEAF1_T(*(probs + IsRepG2 + state))
+            prob = probs + IsRepG2 + state;
+            if (code < bound)
+            {
+              UPD0(prob)
+              LEAF0_T(*(probs + RepLenCoder + LenChoice))
+              distance = rep2;
+            }
+            else
+            {
+              UPD1(prob)
+              LEAF1_T(*(probs + RepLenCoder + LenChoice))
+              distance = rep3;
+              rep3 = rep2;
+            }
+            rep2 = rep1;
+          }
+          rep1 = rep0;
+          rep0 = distance;
+        }
+        state = state < kNumLitStates ? 8 : 11;
+        prob = probs + RepLenCoder;
+      }
+      
+      /* here: ttt == prob[LenChoice], bound is ready */
+      {
+        CLzmaProb *probLen = prob + LenChoice;
+        if (code < bound)
+        {
+          UPD0(probLen)
+          probLen = prob + LenLow + GET_LEN_STATE;
+          LEAF0_T(probLen[1])
+          len = 1;
+          TREE_E(probLen, len)
+          TREE_E(probLen, len)
+          {
+            unsigned l0_ = len + len - 8;
+            unsigned tp0_ = *(probs + PosSlot + ((l0_ < 3 ? l0_ : 3) << kNumPosSlotBits) + 1);
+            unsigned tp1_ = *(probs + PosSlot + ((l0_ + 1 < 3 ? l0_ + 1 : 3) << kNumPosSlotBits) + 1);
+            TREE_E_LASTT(probLen, len, tp0_, tp1_)
+          }
+          len -= 8;
+        }
+        else
+        {
+          UPD1(probLen)
+          probLen = prob + LenChoice2;
+          LEAF1_T(*probLen)
+          if (code < bound)
+          {
+            UPD0(probLen)
+            probLen = prob + LenLow + GET_LEN_STATE + (1 << kLenNumLowBits);
+            LEAF0_T(probLen[1])
+            len = 1;
+            TREE_E(probLen, len)
+            TREE_E(probLen, len)
+            {
+              unsigned tp3_ = *(probs + PosSlot + (3 << kNumPosSlotBits) + 1);
+              TREE_E_LASTT(probLen, len, tp3_, tp3_)
+            }
+          }
+          else
+          {
+            UPD1(probLen)
+            probLen = prob + LenHigh;
+            LEAF1_T(probLen[1])
+            len = 1;
+            TREE_E(probLen, len)
+            TREE_E(probLen, len)
+            TREE_E(probLen, len)
+            TREE_E(probLen, len)
+            TREE_E(probLen, len)
+            TREE_E(probLen, len)
+            TREE_E(probLen, len)
+            {
+              unsigned tp3_ = *(probs + PosSlot + (3 << kNumPosSlotBits) + 1);
+              TREE_E_LASTT(probLen, len, tp3_, tp3_)
+            }
+            len -= 0x100;
+            len += kLenNumLowSymbols * 2;
+          }
+        }
+      }
+
+      if (state >= kNumStates)
+      {
+        UInt32 distance;
+        prob = probs + PosSlot +
+            ((len < kNumLenToPosStates ? len : kNumLenToPosStates - 1) << kNumPosSlotBits);
+        /* ttt == prob[1] and bound were prepared by the last length bit */
+        distance = 1;
+        TREE_E(prob, distance)
+        TREE_E(prob, distance)
+        TREE_E(prob, distance)
+        TREE_E(prob, distance)
+        TREE_E(prob, distance)
+        TREE_E_LAST(prob, distance)
+        distance -= 0x40;
+        if (distance >= kStartPosModelIndex)
+        {
+          unsigned posSlot = (unsigned)distance;
+          unsigned numDirectBits = (unsigned)(((distance >> 1) - 1));
+          distance = (2 | (distance & 1));
+          if (posSlot < kEndPosModelIndex)
+          {
+            distance <<= numDirectBits;
+            prob = probs + SpecPos;
+            {
+              UInt32 m = 1;
+              distance++;
+              BIT_FRESH(prob + distance)
+              do
+              {
+                unsigned t0_ = prob[(size_t)distance + m], t1_ = prob[(size_t)distance + m * 2];
+                if (code < bound) { UPD0(prob + distance) distance += m; m += m; LEAF0_T(t0_) }
+                else { UPD1(prob + distance) m += m; distance += m; LEAF1_T(t1_) }
+              }
+              while (--numDirectBits);
+              distance -= m;
+            }
+          }
+          else
+          {
+            numDirectBits -= kNumAlignBits;
+            do
+            {
+              range >>= 1;
+              {
+                UInt32 c1_ = code - range;
+                unsigned b_ = (code >= range);
+                code = b_ ? c1_ : code;
+                distance = (distance << 1) + b_;
+              }
+              NORMALIZE
+            }
+            while (--numDirectBits);
+            prob = probs + Align;
+            distance <<= kNumAlignBits;
+            {
+              unsigned i = 1;
+              BIT_FRESH(prob + 1)
+              REV_E(prob, i, 1)
+              REV_E(prob, i, 2)
+              REV_E(prob, i, 4)
+              if (code < bound) { UPD0(prob + i) i -= 8; LEAF0_N } else { UPD1(prob + i) LEAF1_N }
+              distance |= i;
+            }
+            if (distance == (UInt32)0xFFFFFFFF)
+            {
+              len = kMatchSpecLenStart;
+              state -= kNumStates;
+              break;
+            }
+          }
+        }
+        
+        rep3 = rep2;
+        rep2 = rep1;
+        rep1 = rep0;
+        rep0 = distance + 1;
+        state = (state < kNumStates + kNumLitStates) ? kNumLitStates : kNumLitStates + 3;
+        if (distance >= (checkDicSize == 0 ? processedPos: checkDicSize))
+        {
+          len += kMatchSpecLen_Error_Data + kMatchMinLen;
+          // len = kMatchSpecLen_Error_Data;
+          // len += kMatchMinLen;
+          break;
+        }
+      }
+
+      len += kMatchMinLen;
+
+      {
+        SizeT rem;
+        unsigned curLen;
+        SizeT pos;
+        
+        if ((rem = limit - dicPos) == 0)
+        {
+          /*
+          We stop decoding and return SZ_OK, and we can resume decoding later.
+          Any error conditions can be tested later in caller code.
+          For more strict mode we can stop decoding with error
+          // len += kMatchSpecLen_Error_Data;
+          */
+          break;
+        }
+        
+        curLen = ((rem < len) ? (unsigned)rem : len);
+        pos = dicPos - rep0 + (dicPos < rep0 ? dicBufSize : 0);
+
+        processedPos += (UInt32)curLen;
+        ttt = *NEXT_ISMATCH_PROB; bound = RC_MUL(range >> kNumBitModelTotalBits, ttt);
+
+        len -= curLen;
+        if (curLen <= dicBufSize - pos)
+        {
+          Byte *dest = dic + dicPos;
+          ptrdiff_t src = (ptrdiff_t)pos - (ptrdiff_t)dicPos;
+          const Byte *lim = dest + curLen;
+          dicPos += (SizeT)curLen;
+          do
+            *(dest) = (Byte)*(dest + src);
+          while (++dest != lim);
+        }
+        else
+        {
+          do
+          {
+            dic[dicPos++] = dic[pos];
+            if (++pos == dicBufSize)
+              pos = 0;
+          }
+          while (--curLen != 0);
+        }
+      }
+    }
+  }
+  while (dicPos < limit && buf < bufLimit);
+
+  NORMALIZE
+  E2K_STORE_STATE
+  return (UInt64)(size_t)probs | ((UInt64)(len >= kMatchSpecLen_Error_Data ? E2K_HELP_END_ERROR : E2K_HELP_END) << 56);
+}
+
+
+#ifdef Z7_LZMA_DEC_E2K_C_MODEL
+
+/* The C model of the asm code in Asm/e2k/LzmaDecOpt.s, for reference and tests. */
+
+int Z7_FASTCALL LzmaDec_E2k_Run(CLzmaDec *p, SizeT limit, const Byte *bufLimit)
+{
+  CLzmaProb *probs = GET_PROBS;
+  unsigned pbMask = ((unsigned)1 << (p->prop.pb)) - 1;
+  unsigned lc = p->prop.lc;
+  unsigned lpMask = ((unsigned)0x100 << p->prop.lp) - ((unsigned)0x100 >> lc);
+  Byte *dic = p->dic;
+  SizeT dicBufSize = p->dicBufSize;
+  UInt64 r = LzmaDec_E2k_Help(p, limit, bufLimit, 0);
+  for (;;)
+  {
+    if ((r >> 56) == E2K_HELP_END || (r >> 56) == E2K_HELP_END_ERROR) return (r >> 56) == E2K_HELP_END ? SZ_OK : SZ_ERROR_DATA;
+    {
+      unsigned state = (unsigned)p->state;
+      UInt32 rep0 = p->reps[0];
+      SizeT dicPos = p->dicPos;
+      UInt32 processedPos = p->processedPos;
+      const Byte *buf = p->buf;
+      UInt32 range = p->range, code = p->code, bound;
+      unsigned ttt;
+      CLzmaProb *prob = (CLzmaProb *)(size_t)(r & (((UInt64)1 << 48) - 1)) - 1;
+      if ((r >> 56) == E2K_HELP_MATCHED_LIT) { unsigned mb_ = (unsigned)(r >> 48) & 0xFF; prob -= 0x100 + ((mb_ << 1) & 0x100); }
+      for (;;)
+      {
+        unsigned symbol = 1;
+        const Byte *bufc = buf;
+        if (state < kNumLitStates)
+        {
+          state -= (state < 4) ? state : 3;
+          do { CLzmaProb *q = prob + symbol; NORMALIZE if (symbol >= 0x40 && symbol < 0x80) bufc = buf; ttt = *q; bound = RC_MUL(range >> 11, ttt);
+            if (code < bound) { range = bound; UPD0(q) symbol += symbol; }
+            else { range -= bound; code -= bound; UPD1(q) symbol += symbol + 1; } } while (symbol < 0x100);
+        }
+        else
+        {
+          unsigned matchByte = dic[dicPos - rep0 + (dicPos < rep0 ? dicBufSize : 0)];
+          unsigned offs = 0x100;
+          state -= (state < 10) ? 3 : 6;
+          do { unsigned bit; CLzmaProb *q; matchByte += matchByte; bit = offs; offs &= matchByte; q = prob + (offs + bit + symbol);
+            NORMALIZE if (symbol >= 0x40 && symbol < 0x80) bufc = buf; ttt = *q; bound = RC_MUL(range >> 11, ttt);
+            if (code < bound) { range = bound; UPD0(q) symbol += symbol; offs ^= bit; }
+            else { range -= bound; code -= bound; UPD1(q) symbol += symbol + 1; } } while (symbol < 0x100);
+        }
+        NORMALIZE
+        dic[dicPos++] = (Byte)symbol;
+        processedPos++;
+        /* the asm tests the input limit two bits early, with a margin of 2 bytes */
+        if (!(dicPos < limit && bufc < bufLimit - 2))
+        {
+          p->buf = buf; p->range = range; p->code = code; p->remainLen = 0;
+          p->dicPos = dicPos; p->processedPos = processedPos; p->state = (UInt32)state;
+          return SZ_OK;
+        }
+        prob = NEXT_ISMATCH_PROB;
+        ttt = *prob; bound = RC_MUL(range >> 11, ttt);
+        if (code < bound)
+        {
+          range = bound; UPD0(prob) NORMALIZE
+          prob = probs + Literal + (UInt32)3 * ((((processedPos << 8) + (symbol & 0xFF)) & lpMask) << lc);
+          continue;
+        }
+        range -= bound; code -= bound; NORMALIZE
+        p->buf = buf; p->range = range; p->code = code;
+        p->dicPos = dicPos; p->processedPos = processedPos; p->state = (UInt32)state;
+        r = LzmaDec_E2k_Help(p, limit, bufLimit, 1);
+        break;
+      }
+    }
+  }
+}
+
+#else
+
+int Z7_FASTCALL LzmaDec_E2k_Run(CLzmaDec *p, SizeT limit, const Byte *bufLimit);
+
+#endif
+
+static
+int Z7_FASTCALL LZMA_DECODE_REAL(CLzmaDec *p, SizeT limit, const Byte *bufLimit)
+{
+  // the asm code supports (lc <= 4) that covers all LZMA2 streams
+  if (p->prop.lc > 4)
+    return LzmaDec_DecodeReal_C(p, limit, bufLimit);
+  return LzmaDec_E2k_Run(p, limit, bufLimit);
+}
+
+#endif // Z7_LZMA_DEC_OPT_E2K
 
 
 

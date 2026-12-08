@@ -162,6 +162,9 @@ To compile 7-Zip for arm64 with assembler:
 To compile 7-Zip for arm64 for macOS:
   make -j -f ../../cmpl_mac_arm64.mak
 
+To compile 7-Zip for e2k (Elbrus, elbrus-v5) with LCC and assembler:
+  make -j -f ../../cmpl_gcc_e2k.mak
+
 Also you can change some compiler options in the "mak" files:
   cmpl_gcc.mak
   var_gcc.mak
