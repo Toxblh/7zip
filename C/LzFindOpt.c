@@ -241,6 +241,20 @@ UInt32 * Z7_FASTCALL GetMatchesSpecN_2(const Byte *lenLimit, size_t pos, const B
     if (delta == 0)
       return NULL;
 
+   #if defined(__e2k__) && defined(__GNUC__)
+    /* e2k (in-order core): we start the cache misses for the root node of the next position */
+    if (hash != size)
+    {
+      const UInt32 deltaNext = *hash;
+      const size_t cbp1 = _cyclicBufferPos + 1;
+      if (deltaNext < _cyclicBufferSize)
+      {
+        __builtin_prefetch(son + ((cbp1 - deltaNext + (cbp1 < deltaNext ? _cyclicBufferSize : 0)) << 1));
+        __builtin_prefetch(cur + 1 - deltaNext);
+      }
+    }
+   #endif
+
     lenLimit++;
 
   #ifndef cbs
