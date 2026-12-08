@@ -1339,6 +1339,11 @@ $O/LzmaDecOpt.o: ../../../../Asm/arm64/LzmaDecOpt.S ../../../../Asm/arm64/7zAsm.
 	$(CC) $(CFLAGS) $(ASM_FLAGS) $<
 endif
 
+ifdef IS_E2K
+$O/LzmaDecOpt.o: ../../../../Asm/e2k/LzmaDecOpt.s
+	$(CC) $(CFLAGS) $<
+endif
+
 $O/LzmaDec.o: ../../../../C/LzmaDec.c
 	$(CC) $(CFLAGS) -DZ7_LZMA_DEC_OPT $<
 
