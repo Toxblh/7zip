@@ -16,12 +16,35 @@
 
 #define RC_INIT_SIZE 5
 
+/*
+RC_MUL(a, b) : the multiplication for (bound) in the range decoder.
+  e2k (elbrus-v5): the integer multiplication (muls) has 6 cycles latency,
+  but packed 32-bit multiplication (pmullw) delivers the result
+  to an integer consumer in 4 cycles. (a * b) < (1 << 32) here.
+*/
+#if defined(__e2k__) && defined(__LCC__) && defined(__iset__) && (__iset__ >= 5)
+  #define RC_MUL(a, b)  ((UInt32)__builtin_e2k_pmullw((UInt32)(a), (UInt32)(b)))
+#else
+  #define RC_MUL(a, b)  ((a) * (b))
+#endif
+
 #ifndef Z7_LZMA_DEC_OPT
+
+/*
+Z7_LZMA_DEC_USE_SPEC_LOAD : the probabilities of both child nodes of the
+  bit tree are loaded before the current bit is known. So the serial chain
+  of each bit is (multiply -> compare) instead of (load -> multiply -> compare).
+  It helps on in-order cores (e2k), where nothing else hides the load latency.
+  Out-of-order cores don't need it.
+*/
+#if defined(__e2k__) && !defined(Z7_LZMA_SIZE_OPT) && !defined(Z7_LZMA_DEC_NO_SPEC_LOAD)
+  #define Z7_LZMA_DEC_USE_SPEC_LOAD
+#endif
 
 #define kNumMoveBits 5
 #define NORMALIZE if (range < kTopValue) { range <<= 8; code = (code << 8) | (*buf++); }
 
-#define IF_BIT_0(p) ttt = *(p); NORMALIZE; bound = (range >> kNumBitModelTotalBits) * (UInt32)ttt; if (code < bound)
+#define IF_BIT_0(p) ttt = *(p); NORMALIZE; bound = RC_MUL(range >> kNumBitModelTotalBits, (UInt32)ttt); if (code < bound)
 #define UPDATE_0(p) range = bound; *(p) = (CLzmaProb)(ttt + ((kBitModelTotal - ttt) >> kNumMoveBits));
 #define UPDATE_1(p) range -= bound; code -= bound; *(p) = (CLzmaProb)(ttt - (ttt >> kNumMoveBits));
 #define GET_BIT2(p, i, A0, A1) IF_BIT_0(p) \
@@ -40,10 +63,83 @@
 #define TREE_DECODE(probs, limit, i) \
   { i = 1; do { TREE_GET_BIT(probs, i); } while (i < limit); i -= limit; }
 
+#ifdef Z7_LZMA_DEC_USE_SPEC_LOAD
+
+/* (ttt) must contain the probability of the current node (probs[i]) */
+#define IF_BIT_0_TTT NORMALIZE; bound = RC_MUL(range >> kNumBitModelTotalBits, (UInt32)ttt); if (code < bound)
+
+#define TREE_GET_BIT_SPEC(probs, i) { \
+  const unsigned t0 = (probs)[(size_t)(i) * 2]; \
+  const unsigned t1 = (probs)[(size_t)(i) * 2 + 1]; \
+  IF_BIT_0_TTT { UPDATE_0((probs) + (i))  i = (i + i);      ttt = t0; } \
+  else         { UPDATE_1((probs) + (i))  i = (i + i) + 1;  ttt = t1; } }
+
+#define TREE_GET_BIT_LAST(probs, i) { \
+  IF_BIT_0_TTT { UPDATE_0((probs) + (i))  i = (i + i); } \
+  else         { UPDATE_1((probs) + (i))  i = (i + i) + 1; } }
+
+#define TREE_3_DECODE(probs, i) \
+  { i = 1; ttt = (probs)[1]; \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_LAST(probs, i) }
+
+#define TREE_8_DECODE(probs, i) \
+  { i = 1; ttt = (probs)[1]; \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_LAST(probs, i) \
+  i -= 0x100; }
+
+/* (ci) is the index of the current probability in (prob), (ttt == prob[ci]) */
+#define MATCHED_LITER_DEC_SPEC { \
+  const unsigned mb = matchByte + matchByte; \
+  const unsigned offsB = offs & mb; \
+  const unsigned offsA = offs ^ offsB; \
+  const unsigned symA = symbol + symbol; \
+  const unsigned iA = (offsA & (mb + mb)) + offsA + symA; \
+  const unsigned iB = (offsB & (mb + mb)) + offsB + symA + 1; \
+  const unsigned tA = prob[iA]; \
+  const unsigned tB = prob[iB]; \
+  IF_BIT_0_TTT { UPDATE_0(prob + ci)  symbol = symA;      offs = offsA;  ci = iA;  ttt = tA; } \
+  else         { UPDATE_1(prob + ci)  symbol = symA + 1;  offs = offsB;  ci = iB;  ttt = tB; } \
+  matchByte = mb; }
+
+#define MATCHED_LITER_DEC_LAST \
+  IF_BIT_0_TTT { UPDATE_0(prob + ci)  symbol = symbol + symbol; } \
+  else         { UPDATE_1(prob + ci)  symbol = symbol + symbol + 1; }
+
+#else
+
+#define TREE_3_DECODE(probs, i) \
+  { i = 1; \
+  TREE_GET_BIT(probs, i) \
+  TREE_GET_BIT(probs, i) \
+  TREE_GET_BIT(probs, i) }
+
+#define TREE_8_DECODE(probs, i) TREE_DECODE(probs, (1 << kLenNumHighBits), i)
+
+#endif // Z7_LZMA_DEC_USE_SPEC_LOAD
+
 /* #define Z7_LZMA_SIZE_OPT */
 
 #ifdef Z7_LZMA_SIZE_OPT
 #define TREE_6_DECODE(probs, i) TREE_DECODE(probs, (1 << 6), i)
+#elif defined(Z7_LZMA_DEC_USE_SPEC_LOAD)
+#define TREE_6_DECODE(probs, i) \
+  { i = 1; ttt = (probs)[1]; \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_SPEC(probs, i) \
+  TREE_GET_BIT_LAST(probs, i) \
+  i -= 0x40; }
 #else
 #define TREE_6_DECODE(probs, i) \
   { i = 1; \
@@ -69,7 +165,7 @@
 
 #define NORMALIZE_CHECK if (range < kTopValue) { if (buf >= bufLimit) return DUMMY_INPUT_EOF; range <<= 8; code = (code << 8) | (*buf++); }
 
-#define IF_BIT_0_CHECK(p) ttt = *(p); NORMALIZE_CHECK bound = (range >> kNumBitModelTotalBits) * (UInt32)ttt; if (code < bound)
+#define IF_BIT_0_CHECK(p) ttt = *(p); NORMALIZE_CHECK bound = RC_MUL(range >> kNumBitModelTotalBits, (UInt32)ttt); if (code < bound)
 #define UPDATE_0_CHECK range = bound;
 #define UPDATE_1_CHECK range -= bound; code -= bound;
 #define GET_BIT2_CHECK(p, i, A0, A1) IF_BIT_0_CHECK(p) \
@@ -275,6 +371,16 @@ int Z7_FASTCALL LZMA_DECODE_REAL(CLzmaDec *p, SizeT limit, const Byte *bufLimit)
         symbol = 1;
         #ifdef Z7_LZMA_SIZE_OPT
         do { NORMAL_LITER_DEC } while (symbol < 0x100);
+        #elif defined(Z7_LZMA_DEC_USE_SPEC_LOAD)
+        ttt = prob[1];
+        TREE_GET_BIT_SPEC(prob, symbol)
+        TREE_GET_BIT_SPEC(prob, symbol)
+        TREE_GET_BIT_SPEC(prob, symbol)
+        TREE_GET_BIT_SPEC(prob, symbol)
+        TREE_GET_BIT_SPEC(prob, symbol)
+        TREE_GET_BIT_SPEC(prob, symbol)
+        TREE_GET_BIT_SPEC(prob, symbol)
+        TREE_GET_BIT_LAST(prob, symbol)
         #else
         NORMAL_LITER_DEC
         NORMAL_LITER_DEC
@@ -300,6 +406,19 @@ int Z7_FASTCALL LZMA_DECODE_REAL(CLzmaDec *p, SizeT limit, const Byte *bufLimit)
           MATCHED_LITER_DEC
         }
         while (symbol < 0x100);
+        #elif defined(Z7_LZMA_DEC_USE_SPEC_LOAD)
+        {
+          unsigned ci = (offs & (matchByte + matchByte)) + offs + symbol;
+          ttt = prob[ci];
+          MATCHED_LITER_DEC_SPEC
+          MATCHED_LITER_DEC_SPEC
+          MATCHED_LITER_DEC_SPEC
+          MATCHED_LITER_DEC_SPEC
+          MATCHED_LITER_DEC_SPEC
+          MATCHED_LITER_DEC_SPEC
+          MATCHED_LITER_DEC_SPEC
+          MATCHED_LITER_DEC_LAST
+        }
         #else
         {
           unsigned bit;
@@ -429,10 +548,7 @@ int Z7_FASTCALL LZMA_DECODE_REAL(CLzmaDec *p, SizeT limit, const Byte *bufLimit)
         {
           UPDATE_0(probLen)
           probLen = prob + LenLow + GET_LEN_STATE;
-          len = 1;
-          TREE_GET_BIT(probLen, len)
-          TREE_GET_BIT(probLen, len)
-          TREE_GET_BIT(probLen, len)
+          TREE_3_DECODE(probLen, len)
           len -= 8;
         }
         else
@@ -443,16 +559,13 @@ int Z7_FASTCALL LZMA_DECODE_REAL(CLzmaDec *p, SizeT limit, const Byte *bufLimit)
           {
             UPDATE_0(probLen)
             probLen = prob + LenLow + GET_LEN_STATE + (1 << kLenNumLowBits);
-            len = 1;
-            TREE_GET_BIT(probLen, len)
-            TREE_GET_BIT(probLen, len)
-            TREE_GET_BIT(probLen, len)
+            TREE_3_DECODE(probLen, len)
           }
           else
           {
             UPDATE_1(probLen)
             probLen = prob + LenHigh;
-            TREE_DECODE(probLen, (1 << kLenNumHighBits), len)
+            TREE_8_DECODE(probLen, len)
             len += kLenNumLowSymbols * 2;
           }
         }
