@@ -387,7 +387,22 @@ GetHeads_DECL(4)
       // crc1[i] = rotlFixed(v, 8) & hashMask;
     }
   }
+ #if defined(__e2k__) && defined(__GNUC__)
+  /* e2k (in-order core): we prefetch the hash slot for (p + GET_HEADS_PREFETCH_DIST) position */
+  #define GET_HEADS_PREFETCH_DIST 24
+  for (; numHeads != 0; numHeads--)
+  {
+    const UInt32 value = crc0[p[0]] ^ crc1[p[3]] ^ (UInt32)GetUi16(p+1);
+    if (numHeads > GET_HEADS_PREFETCH_DIST)
+      __builtin_prefetch(hash + (crc0[p[GET_HEADS_PREFETCH_DIST]] ^ crc1[p[GET_HEADS_PREFETCH_DIST + 3]]
+          ^ (UInt32)GetUi16(p + GET_HEADS_PREFETCH_DIST + 1)));
+    p++;
+    *heads++ = pos - hash[value];
+    hash[value] = pos++;
+  }
+ #else
   GetHeads_LOOP(crc0[p[0]] ^ crc1[p[3]] ^ (UInt32)GetUi16(p+1))
+ #endif
 }
 
 GetHeads_DECL(4b)
